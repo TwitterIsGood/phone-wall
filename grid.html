@@ -25,15 +25,19 @@
  .dot.unknown{background:#eab308}
  .tcanvas{width:100%;height:auto;max-width:100%;display:block;background:#000;border-radius:6px;touch-action:none;user-select:none;-webkit-user-drag:none}
  .tile.offline .tcanvas{opacity:.35}
+ .tile.active{outline:2px solid #2d6cdf;outline-offset:1px}
+ #kbd{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;pointer-events:none;font-size:16px}
  #toast{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);background:rgba(0,0,0,.8);color:#ddd;padding:6px 12px;border-radius:999px;font-size:12px;display:none;z-index:20}
 </style></head><body>
 <header>
  <span class="title" data-i18n="title">Phone Wall</span>
  <span class="sub" data-i18n="gridSubtitle"></span>
+ <span class="sub" data-i18n="typingHint"></span>
  <select id="lang"></select>
  <a class="btn" id="singleLink" href="/" data-i18n="single" data-i18n-title="openSingle">Single view</a>
 </header>
 <div id="grid"></div>
+<textarea id="kbd" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
 <div id="toast"></div>
 <script src="/i18n.js"></script>
 <script>
@@ -47,9 +51,67 @@ let cur=localStorage.getItem('pm_dev')||'';
 document.getElementById('singleLink').href='/?dev='+encodeURIComponent(cur);
 function toast(t){const e=document.getElementById('toast');e.textContent=t;e.style.display='block';clearTimeout(toast._t);toast._t=setTimeout(()=>e.style.display='none',1500);}
 function post(path){return fetch(path,{method:'POST'});}
+// ---- keyboard & paste capture ----
+// Clicking a tile focuses an offscreen textarea; everything typed (or pasted)
+// there is streamed to that tile.  Keeping the capture off the visible UI
+// avoids an extra input row on every tile.
+const KBD=document.getElementById('kbd');
+let activeTile=null, pendText='', pendTimer=0;
+function flushPending(){
+  clearTimeout(pendTimer); pendTimer=0;
+  const t=pendText; pendText='';
+  if(t&&activeTile) activeTile.sendText(t,false);
+}
+function queueText(t){ pendText+=t; clearTimeout(pendTimer); pendTimer=setTimeout(flushPending,60); }
+function setActive(t){
+  if(t!==activeTile) flushPending();
+  activeTile=t; tiles.forEach(x=>x.el.classList.toggle('active',x===t));
+}
+function flushKbd(){
+  const v=KBD.value;
+  if(!v) return;
+  KBD.value='';
+  queueText(v);
+}
+KBD.addEventListener('input',e=>{ if(e.isComposing) return; flushKbd(); });
+KBD.addEventListener('compositionend',()=>setTimeout(flushKbd,0));
+const SPECIAL_KEYS={Backspace:67,Enter:66,Tab:61,Escape:111,Delete:112,
+  ArrowLeft:21,ArrowRight:22,ArrowUp:19,ArrowDown:20,Home:122,End:123,PageUp:92,PageDown:93};
+KBD.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229) return;      // IME composing: wait for commit
+  const kc=SPECIAL_KEYS[e.key];
+  if(kc==null) return;                            // printable: handled by input
+  e.preventDefault();
+  flushPending();
+  if(activeTile) activeTile.sendKey(kc);
+});
+// Paste explicitly instead of relying on the hidden textarea's native
+// insertion; Cmd+V and Ctrl+V both end up here.
+KBD.addEventListener('paste',e=>{
+  const t=e.clipboardData&&e.clipboardData.getData('text');
+  if(!t) return;
+  e.preventDefault(); KBD.value=''; flushPending();
+  if(activeTile) activeTile.sendText(t,true);
+});
+KBD.addEventListener('blur',flushPending);
+window.addEventListener('pagehide',flushPending);
+document.addEventListener('paste',e=>{
+  if(document.activeElement===KBD) return;
+  const t=e.clipboardData&&e.clipboardData.getData('text');
+  if(!t) return;
+  if(!activeTile){ toast(I18N.t('pickTileFirst')); return; }
+  e.preventDefault(); flushPending(); activeTile.sendText(t,true);
+});
+function activateKbd(t){
+  const wasActive=activeTile===t;
+  setActive(t);
+  KBD.value='';
+  try{KBD.focus({preventScroll:true});}catch(e){try{KBD.focus();}catch(_){}}
+  if(!wasActive) toast(I18N.t('typingTo',{name:t.name}));
+}
 async function loadDevices(){
   const r=await fetch('/devices'); const d=await r.json();
-  GRID.innerHTML=''; tiles=[];
+  GRID.innerHTML=''; tiles=[]; activeTile=null;
   (d.devices||[]).forEach(o=>{
     if(typeof o==='string') o={key:o,name:o};
     tiles.push(new Tile(o.key,o.name));
@@ -92,6 +154,10 @@ class Tile{
     this.decoder=null; this.cfgKey=''; this.sps=null; this.pps=null; this.pend=[]; this.ts=0;
     this.buf=new Uint8Array(0); this.lastChunk=0; this.idle=0; this.frameCount=0;
     this.g=null; this.lastMove=0;
+    this.el.addEventListener('pointerdown',e=>{
+      setActive(this);
+      if(e.pointerType!=='touch'&&!e.target.closest('button')) activateKbd(this);
+    },true);
     this.bindInput();
     this.connect();
   }
@@ -270,6 +336,18 @@ class Tile{
       try{this.ws.send(JSON.stringify({a:'key',k})); return;}catch(e){}
     }
     post(`/key/${encodeURIComponent(this.key)}?k=${k}`).catch(()=>{});
+  }
+  sendKey(kc){
+    if(this.wsReady&&this.wsInput&&this.ws&&this.ws.readyState===1){
+      try{this.ws.send(JSON.stringify({a:'key',kc})); return;}catch(e){}
+    }
+    post(`/key/${encodeURIComponent(this.key)}?kc=${kc}`).catch(()=>{});
+  }
+  sendText(t,paste){
+    if(this.wsReady&&this.wsInput&&this.ws&&this.ws.readyState===1){
+      try{const m={a:'text',t}; if(paste) m.paste=true; this.ws.send(JSON.stringify(m)); return;}catch(e){}
+    }
+    post(`/text/${encodeURIComponent(this.key)}?t=${encodeURIComponent(t)}${paste?'&paste=1':''}`).catch(()=>{});
   }
   send(a,nx,ny){
     if(this.wsReady&&this.wsInput&&this.ws&&this.ws.readyState===1){

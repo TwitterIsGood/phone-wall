@@ -10,12 +10,15 @@ import (
 )
 
 type wsMsg struct {
-	A  string  `json:"a"`
-	X  float64 `json:"x"`
-	Y  float64 `json:"y"`
-	FW float64 `json:"fw"`
-	FH float64 `json:"fh"`
-	K  string  `json:"k"`
+	A     string  `json:"a"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	FW    float64 `json:"fw"`
+	FH    float64 `json:"fh"`
+	K     string  `json:"k"`
+	KC    uint32  `json:"kc"`
+	T     string  `json:"t"`
+	Paste bool    `json:"paste"`
 }
 
 func wsHandler(w http.ResponseWriter, r *http.Request) {
@@ -106,10 +109,16 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			_, _ = sess.control.Write(touchPacket(act, x, y, sw, sh))
 		case "key":
-			if kc, ok := keycodes[m.K]; ok {
+			kc := m.KC
+			if kc == 0 {
+				kc = keycodes[m.K]
+			}
+			if kc != 0 {
 				_, _ = sess.control.Write(keyPacket(0, kc))
 				_, _ = sess.control.Write(keyPacket(1, kc))
 			}
+		case "text":
+			injectText(dev, sess.control, nil, m.T, m.Paste)
 		}
 	}
 }

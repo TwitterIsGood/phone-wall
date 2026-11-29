@@ -335,12 +335,18 @@ func handleTileWS(w http.ResponseWriter, r *http.Request, key, dev string) {
 				log.Printf("TILE %s control write: %v", key, werr)
 			}
 		case "key":
-			if kc, ok := keycodes[m.K]; ok {
+			kc := m.KC
+			if kc == 0 {
+				kc = keycodes[m.K]
+			}
+			if kc != 0 {
 				ts.ctrlMu.Lock()
 				_, _ = ts.control.Write(keyPacket(0, kc))
 				_, _ = ts.control.Write(keyPacket(1, kc))
 				ts.ctrlMu.Unlock()
 			}
+		case "text":
+			injectText(ts.dev, ts.control, &ts.ctrlMu, m.T, m.Paste)
 		}
 	}
 }

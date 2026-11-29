@@ -13,7 +13,7 @@
   <p><a href="README.md">English</a> · 简体中文</p>
 </div>
 
-Phone Wall 把通过 USB 或无线 ADB 连接的安卓设备变成一个自托管的网页手机墙。每个格子都是实时画面，可以直接点按、滑动、按返回/主页/后台、输入文字。它直接驱动 `scrcpy-server`，用浏览器的 WebCodecs 解码 H.264；没有桌面客户端、没有前端构建步骤、没有云服务。
+Phone Wall 把通过 USB 或无线 ADB 连接的安卓设备变成一个自托管的网页手机墙。每个格子都是实时画面，可以直接点按、滑动、按返回/主页/后台、输入或粘贴文字。它直接驱动 `scrcpy-server`，用浏览器的 WebCodecs 解码 H.264；没有桌面客户端、没有前端构建步骤、没有云服务。
 
 ![架构](docs/architecture.svg)
 
@@ -22,7 +22,8 @@ Phone Wall 把通过 USB 或无线 ADB 连接的安卓设备变成一个自托�
 - **真正的一屏多机。** `/grid` 平铺所有手机，每个格子独立控制；`/` 是单台手机的专注视图。
 - **同一设备共享一路会话。** 多个标签页 / 多个人看同一台手机只用一个 scrcpy 编码器；缓存最近的 SPS/PPS + IDR，新连接立刻出画面；最后一个观看者离开 30 秒后才回收。
 - **单屏 60fps，平铺更省资源。** 单屏请求原生分辨率 60fps；格子请求 30fps、最长边 1440px。
-- **输入走 scrcpy 控制通道。** 触摸和按键与视频共用同一路连接；控制通道不可用时自动回退到 HTTP 注入。
+- **输入走 scrcpy 控制通道。** 触摸、按键和文字与视频共用同一路连接；粘贴和 Unicode 文字通过设备剪贴板 + `KEYCODE_PASTE` 下发，一次控制消息即可，不必走 adb。控制通道不可用时自动回退到 HTTP 注入。
+- **点哪台就打哪台。** 点一下画面后直接用键盘输入，退格、Delete、回车、Tab、方向键、Home/End 都会转发；`Ctrl+V` / `Cmd+V` 直接粘贴。
 - **老设备兜底。** `scrcpy-server` 起不来时（例如 Android 6 的 OPPO A57）自动回退 `screenrecord` + `adb input`，不会留下黑屏。
 - **零配置发现。** 没有配置文件时用 `adb devices -l` 自动发现；同一台手机的 USB 与无线条目会按 `ro.serialno` 合并，并按型号命名。
 - **改名与状态。** 页面内改名（写入 `names.json`），在线/离线状态一目了然。
@@ -86,7 +87,7 @@ go run . --scrcpy-jar /path/to/scrcpy-server
 
 每台设备以 `tunnel_forward=true`、`raw_stream=true`、`control=true` 和独立的 `scid` 启动 `scrcpy-server`，通过同一个 `adb forward` 打开视频和控制两条 TCP 连接。服务端把字节流切成 Annex-B NAL，缓存最近的关键帧组，再通过 WebSocket 发给浏览器。浏览器用 SPS/PPS 构造 `avcC`，把 NAL 封装成 `EncodedVideoChunk` 交给 `VideoDecoder`，解码帧直接画到 `<canvas>`。
 
-触摸和按键使用 scrcpy 的二进制控制协议（32 字节 inject-touch、14 字节 inject-keycode）。控制通道不可用时，前端回退到 `POST /tap`、`/swipe`、`/key`、`/text`，由服务端调用 `adb shell input`。
+触摸和按键使用 scrcpy 的二进制控制协议（32 字节 inject-touch、14 字节 inject-keycode）。短 ASCII 文字走 inject-text；粘贴、长文本和含非 ASCII 字符的内容走 set-clipboard 消息并带 paste 标记，由 scrcpy-server 注入 `KEYCODE_PASTE`。这也是 scrcpy 官方「把电脑剪贴板粘贴到设备」的路径，能避开每次提交约 250ms 的 `adb shell am broadcast` 开销。控制通道不可用时，前端回退到 `POST /tap`、`/swipe`、`/key`、`/text`，由服务端调用 `adb shell input`（Unicode 则用 ADBKeyboard）。
 
 ## 配置
 
@@ -130,17 +131,18 @@ go run . --scrcpy-jar /path/to/scrcpy-server
 | `GET /status` | `{"status":{"<key>":"device"\|"offline"}}`。 |
 | `GET /frame/{key}` | PNG 快照，用于首帧。 |
 | `GET /ws?dev={key}[&tile=1]` | WebSocket 传 H.264；文本消息承载输入。 |
-| `POST /key/{key}?k=back\|home\|recents\|enter\|wake` | 按键。 |
+| `POST /key/{key}?k=back\|home\|recents\|enter\|wake\|del\|tab\|esc` | 按键。 |
+| `POST /key/{key}?kc=67` | 按 Android 数字键码发送按键（`kc` 优先于 `k`）。 |
 | `POST /tap/{key}?x=&y=&fw=&fh=` | 按画面坐标点击。 |
 | `POST /swipe/{key}?x1=&y1=&x2=&y2=&d=&fw=&fh=` | 滑动。 |
-| `POST /text/{key}?t=` | 输入文字（ASCII，遵循 `adb input text` 规则）。 |
+| `POST /text/{key}?t=[&paste=1]` | 输入文字。ASCII 走按键注入；`paste=1` 和 Unicode 走设备剪贴板（回退设备用 ADBKeyboard）。 |
 | `POST /rename/{key}?name=` | 设置或清除显示名称。 |
 
 ## 限制
 
 - **只有画面，没有声音。**
 - **单指操作。** 点击、拖动、滑动可用；双指缩放/多指手势不支持。
-- **文字输入仅 ASCII。** 走 `adb shell input text`；中文等需要设备端输入法。
+- **回退设备的 Unicode 需要辅助工具。** 有 scrcpy 控制通道时，输入和粘贴都支持 Unicode（经由设备剪贴板）。`screenrecord` 回退下，ASCII 走 `adb shell input text`，Unicode 需要设备安装 ADBKeyboard，否则只能输 ASCII。少数禁止剪贴板粘贴的输入框也无法注入文字。
 - **回退模式更慢。** 不能运行新版 scrcpy-server 的设备使用 `screenrecord`，约 30fps、延迟约 1 秒。
 - **无线调试不持久。** 多数手机重启后要重新打开；之后 Phone Wall 会把它标为离线。
 - **这是投屏/控制器，不是设备农场平台。** 不提供装应用、传文件、设备分配、用户管理；需要这些请用 [DeviceFarmer/STF](https://github.com/DeviceFarmer/stf)。

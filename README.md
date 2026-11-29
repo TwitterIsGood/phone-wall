@@ -13,7 +13,7 @@
   <p>English · <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-Phone Wall turns USB or Wi-Fi connected Android devices into one self-hosted browser page. Every tile is a live, interactive screen: tap, swipe, Back / Home / Recents, and type text. It talks to `scrcpy-server` directly and decodes H.264 with the browser's WebCodecs API. There is no desktop client, no front-end build step, and no cloud service.
+Phone Wall turns USB or Wi-Fi connected Android devices into one self-hosted browser page. Every tile is a live, interactive screen: tap, swipe, Back / Home / Recents, and type or paste text. It talks to `scrcpy-server` directly and decodes H.264 with the browser's WebCodecs API. There is no desktop client, no front-end build step, and no cloud service.
 
 ![architecture](docs/architecture.svg)
 
@@ -22,7 +22,8 @@ Phone Wall turns USB or Wi-Fi connected Android devices into one self-hosted bro
 - **A real grid, not one device at a time.** `/grid` shows every phone side by side; each tile is independently controllable. `/` is a focused single-device view.
 - **One shared session per device.** Every viewer of the same phone shares one scrcpy encoder. The latest SPS/PPS + IDR is cached and replayed to new connections, so a fresh tab paints immediately. The session is torn down 30 seconds after the last viewer leaves.
 - **60 fps single view, efficient tiles.** The focused view requests 60 fps at native resolution; tiles ask for 30 fps and at most 1440 px to keep a large wall cheap.
-- **Input over the scrcpy control channel.** Touch and key events are injected through the same socket as the video, with HTTP fallbacks for devices without a control channel.
+- **Input over the scrcpy control channel.** Touch, key and text events are injected through the same socket as the video. Pastes and Unicode text ride the device clipboard plus `KEYCODE_PASTE`, so they take one control message instead of an adb round-trip. Devices without a control channel use the HTTP fallbacks.
+- **Type where you look.** Click a tile and type on your keyboard: Backspace, Delete, Enter, Tab, arrow keys and Home/End are forwarded as key events, and `Ctrl+V` / `Cmd+V` pastes.
 - **Old-device fallback.** If `scrcpy-server` cannot start (for example on an Android 6 OPPO A57), Phone Wall falls back to `screenrecord` plus `adb input` instead of showing a black tile.
 - **Zero-config discovery.** Without a config file, devices are discovered with `adb devices -l`; USB and wireless entries of the same phone are merged by `ro.serialno`, and tiles are named after the model.
 - **Rename and status.** Rename a tile from the UI (`names.json`), and see online/offline state at a glance.
@@ -86,7 +87,7 @@ Open `http://<host>:8765/?token=a-long-random-token` once. Phone Wall sets an Ht
 
 For each device, Phone Wall starts `scrcpy-server` with `tunnel_forward=true`, `raw_stream=true`, `control=true` and a per-session `scid`. It opens two TCP connections through the same `adb forward`: one for video, one for control. Video bytes are split into Annex-B NAL units, the latest keyframe group is cached, and each viewing browser receives the NALs over a WebSocket. The browser builds the `avcC` description from SPS/PPS and feeds `EncodedVideoChunk`s to `VideoDecoder`; decoded frames are drawn to a `<canvas>`.
 
-Touch and key events use scrcpy's binary control protocol (32-byte inject-touch, 14-byte inject-keycode). When the control channel is unavailable, the client falls back to `POST /tap`, `/swipe`, `/key` and `/text`, which call `adb shell input`.
+Touch and key events use scrcpy's binary control protocol (32-byte inject-touch, 14-byte inject-keycode). Small ASCII runs are typed with the inject-text message. Pastes, long strings and anything containing non-ASCII characters go through the set-clipboard message with the paste flag, which also makes the server inject `KEYCODE_PASTE`. This is the same route scrcpy itself takes for "paste computer clipboard to device" and it avoids the ~250 ms cost of `adb shell am broadcast` per commit. When the control channel is unavailable, the client falls back to `POST /tap`, `/swipe`, `/key` and `/text`, which call `adb shell input` (or ADBKeyboard for Unicode).
 
 ## Configuration
 
@@ -130,17 +131,18 @@ All mutating endpoints are `POST`. `/status` and `/frame/{key}` are read-only.
 | `GET /status` | `{"status":{"<key>":"device"\|"offline"}}`. |
 | `GET /frame/{key}` | PNG snapshot, used to paint the first frame. |
 | `GET /ws?dev={key}[&tile=1]` | H.264 over WebSocket; JSON text for input. |
-| `POST /key/{key}?k=back\|home\|recents\|enter\|wake` | Key event. |
+| `POST /key/{key}?k=back\|home\|recents\|enter\|wake\|del\|tab\|esc` | Key event. |
+| `POST /key/{key}?kc=67` | Key event by numeric Android key code (`kc` wins over `k`). |
 | `POST /tap/{key}?x=&y=&fw=&fh=` | Tap in frame coordinates. |
 | `POST /swipe/{key}?x1=&y1=&x2=&y2=&d=&fw=&fh=` | Swipe. |
-| `POST /text/{key}?t=` | Type text (ASCII, `adb input text` rules). |
+| `POST /text/{key}?t=[&paste=1]` | Type text. ASCII stays ASCII; `paste=1` and Unicode use the device clipboard (or ADBKeyboard on fallback devices). |
 | `POST /rename/{key}?name=` | Set or clear a display name. |
 
 ## Limitations
 
 - **Video only.** Audio is not captured or forwarded.
 - **Single pointer.** Tap, drag and swipe work; pinch-to-zoom / two-finger gestures do not.
-- **Text input is ASCII.** It goes through `adb shell input text`; for Unicode, use an IME on the device.
+- **Unicode needs a helper on fallback devices.** With a scrcpy control channel, typing and pasting support Unicode through the device clipboard. In `screenrecord` fallback, ASCII goes through `adb shell input text`, and Unicode needs ADBKeyboard installed; otherwise only ASCII is available. Some apps reject clipboard paste, and those fields will not accept injected text.
 - **Fallback is slower.** Devices that cannot run a modern scrcpy server use `screenrecord`: about 30 fps and roughly a second of latency.
 - **Wireless debugging is not persistent.** Most phones must re-enable it after a reboot; Phone Wall then marks the device offline.
 - **This is a viewer/controller, not a device farm platform.** No app install, file transfer, device allocation or user management. If you need those, look at [DeviceFarmer/STF](https://github.com/DeviceFarmer/stf).
