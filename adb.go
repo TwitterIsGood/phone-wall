@@ -282,6 +282,18 @@ var adbKeycodes = map[string]string{
 	"recents": "KEYCODE_APP_SWITCH",
 	"enter":   "KEYCODE_ENTER",
 	"wake":    "KEYCODE_WAKEUP",
+	"del":     "KEYCODE_DEL",
+	"tab":     "KEYCODE_TAB",
+	"esc":     "KEYCODE_ESCAPE",
+	"delete":  "KEYCODE_FORWARD_DEL",
+	"left":    "KEYCODE_DPAD_LEFT",
+	"right":   "KEYCODE_DPAD_RIGHT",
+	"up":      "KEYCODE_DPAD_UP",
+	"down":    "KEYCODE_DPAD_DOWN",
+	"khome":   "KEYCODE_MOVE_HOME",
+	"kend":    "KEYCODE_MOVE_END",
+	"pgup":    "KEYCODE_PAGE_UP",
+	"pgdn":    "KEYCODE_PAGE_DOWN",
 }
 
 func keyHandler(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +301,19 @@ func keyHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	k := r.URL.Query().Get("k")
+	q := r.URL.Query()
+	// Numeric key codes let the client forward any key the keyboard produces
+	// (Backspace, arrows, ...) without extending this table.
+	if kc := q.Get("kc"); kc != "" {
+		if _, err := strconv.Atoi(kc); err != nil {
+			http.Error(w, "bad key code", http.StatusBadRequest)
+			return
+		}
+		runAdb(dev, "input", "keyevent", kc)
+		jsonReply(w, map[string]any{"ok": true})
+		return
+	}
+	k := q.Get("k")
 	code := adbKeycodes[k]
 	if code == "" {
 		http.Error(w, "unknown key", http.StatusBadRequest)
@@ -312,8 +336,9 @@ func textHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t := strings.ReplaceAll(r.URL.Query().Get("t"), " ", "%s")
-	runAdb(dev, "input", "text", shellQuote(t))
+	q := r.URL.Query()
+	// Used by devices without a control channel (the screenrecord fallback).
+	injectText(dev, nil, nil, q.Get("t"), q.Get("paste") == "1")
 	jsonReply(w, map[string]any{"ok": true})
 }
 

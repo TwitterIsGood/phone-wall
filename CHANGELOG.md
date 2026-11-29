@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Type directly into a tile: click it, then use the keyboard. Backspace,
+  Delete, Enter, Tab, Escape, arrow keys and Home/End are forwarded as key
+  events, and `Ctrl+V` / `Cmd+V` pastes.
+- Unicode-aware text input and paste via scrcpy's set-clipboard control
+  message with the paste flag (`KEYCODE_PASTE`). This replaces the per-commit
+  `adb shell am broadcast` round-trip for pasted or non-ASCII text.
+- ADBKeyboard fallback for Unicode on devices without a control channel, with
+  the active IME queried at most once every 15 seconds.
+- `kc=` numeric key codes on `POST /key/{key}` and a `paste=1` flag on
+  `POST /text/{key}`.
+- A keyboard button in the single-device view, and a click-to-type hint in
+  the grid, localized in all four UI languages.
+
+### Changed
+
+- The client batches typed text for ~60 ms before sending, so fast typing
+  produces one control message instead of one per key.
+- The grid header hint and tile selection (blue outline) make the active
+  keyboard target explicit.
+
 ## [0.1.1] - 2026-11-24
 
 ### Added

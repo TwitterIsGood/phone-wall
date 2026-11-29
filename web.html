@@ -29,6 +29,7 @@
  .keys,.txtrow{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;align-items:center;min-width:0}
  .bar button{background:#2b2b2b;color:#eee;border:1px solid #444;border-radius:8px;padding:8px 10px;font:inherit}
  input[type=text]{background:#1b1b1b;border:1px solid #444;color:#eee;border-radius:8px;padding:8px;flex:1 1 100px;min-width:0;width:auto}
+ #kbd{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;pointer-events:none;font-size:16px}
  @media (max-width:520px){
    header{padding:6px} header button{padding:7px 9px;font-size:13px}
    #wrap{padding:4px} .bar{padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
@@ -54,6 +55,7 @@
   <button id="bHome" data-i18n="home">Home</button>
   <button id="bEnter" data-i18n="enter">Enter</button>
   <button id="bWake" data-i18n="wake">Wake</button>
+  <button id="bKbd" data-i18n="keyboard">⌨ Keyboard</button>
   <button id="bRename" data-i18n="rename">✎ Rename</button>
   <a id="bGrid" href="/grid" data-i18n="grid" style="background:#2b2b2b;color:#eee;border:1px solid #444;border-radius:8px;padding:8px 10px;font:inherit;text-decoration:none;display:inline-block">Grid</a>
  </div>
@@ -62,6 +64,7 @@
   <button id="bType" data-i18n="type">Type</button>
  </div>
 </div>
+<textarea id="kbd" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
 <script src="/i18n.js"></script>
 <script>
 document.title=I18N.t('title');
@@ -341,6 +344,7 @@ async function updateStatus(){
 }
 function switchDev(n){
   if(n===cur) return;
+  flushPending();
   cur=n; localStorage.setItem('pm_dev',n);
   refreshTabs();
   offlineShown=false;
@@ -409,6 +413,7 @@ STAGE.addEventListener('touchcancel',e=>{
 STAGE.addEventListener('pointerdown',e=>{
   if(e.pointerType==='touch') return;
   e.preventDefault(); try{STAGE.setPointerCapture(e.pointerId);}catch(_){}
+  focusKbd();
   gStart(e.clientX,e.clientY);
 });
 STAGE.addEventListener('pointermove',e=>{
@@ -429,15 +434,60 @@ function key(k){
   if((k==='back'||k==='home'||k==='recents'||k==='enter')&&wsReady&&wsInput&&wsSend({a:'key',k})) return;
   post(`/key/${encodeURIComponent(cur)}?k=${k}`);
 }
-function sendText(){
-  const t=document.getElementById('txt').value;
-  post(`/text/${encodeURIComponent(cur)}?t=${encodeURIComponent(t)}`);
+function keyCode(kc){
+  if(wsReady&&wsInput&&wsSend({a:'key',kc})) return;
+  post(`/key/${encodeURIComponent(cur)}?kc=${kc}`);
+}
+function sendTextValue(t,paste){
+  if(!t) return;
+  const m={a:'text',t}; if(paste) m.paste=true;
+  if(wsReady&&wsInput&&wsSend(m)) return;
+  post(`/text/${encodeURIComponent(cur)}?t=${encodeURIComponent(t)}${paste?'&paste=1':''}`);
+}
+function sendText(){sendTextValue(document.getElementById('txt').value);}
+// ---- live keyboard / paste capture (click the screen, then just type) ----
+const KBD=document.getElementById('kbd');
+let pendText='', pendTimer=0;
+function flushPending(){
+  clearTimeout(pendTimer); pendTimer=0;
+  const t=pendText; pendText='';
+  if(t) sendTextValue(t,false);
+}
+function queueText(t){ pendText+=t; clearTimeout(pendTimer); pendTimer=setTimeout(flushPending,60); }
+function flushKbd(){const v=KBD.value; if(!v) return; KBD.value=''; queueText(v);}
+KBD.addEventListener('input',e=>{ if(e.isComposing) return; flushKbd(); });
+KBD.addEventListener('compositionend',()=>setTimeout(flushKbd,0));
+const SPECIAL_KEYS={Backspace:67,Enter:66,Tab:61,Escape:111,Delete:112,
+  ArrowLeft:21,ArrowRight:22,ArrowUp:19,ArrowDown:20,Home:122,End:123,PageUp:92,PageDown:93};
+KBD.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229) return;
+  const kc=SPECIAL_KEYS[e.key];
+  if(kc==null) return;
+  e.preventDefault(); flushPending(); keyCode(kc);
+});
+KBD.addEventListener('paste',e=>{
+  const t=e.clipboardData&&e.clipboardData.getData('text');
+  if(!t) return;
+  e.preventDefault(); KBD.value=''; flushPending(); sendTextValue(t,true);
+});
+KBD.addEventListener('blur',flushPending);
+window.addEventListener('pagehide',flushPending);
+document.addEventListener('paste',e=>{
+  const ae=document.activeElement;
+  if(ae===KBD||ae===document.getElementById('txt')) return;
+  const t=e.clipboardData&&e.clipboardData.getData('text');
+  if(t){e.preventDefault(); flushPending(); sendTextValue(t,true);}
+});
+function focusKbd(){
+  KBD.value='';
+  try{KBD.focus({preventScroll:true});}catch(e){try{KBD.focus();}catch(_){}}
 }
 document.getElementById('bBack').onclick=()=>key('back');
 document.getElementById('bRecents').onclick=()=>key('recents');
 document.getElementById('bHome').onclick=()=>key('home');
 document.getElementById('bEnter').onclick=()=>key('enter');
 document.getElementById('bWake').onclick=()=>key('wake');
+document.getElementById('bKbd').onclick=focusKbd;
 document.getElementById('bRename').onclick=renameCurrent;
 document.getElementById('bType').onclick=sendText;
 document.getElementById('txt').addEventListener('keydown',e=>{if(e.key==='Enter') sendText();});
