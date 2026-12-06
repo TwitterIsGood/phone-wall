@@ -93,6 +93,7 @@ func main() {
 	mux.HandleFunc("GET /status", statusHandler)
 	mux.HandleFunc("GET /devices", devicesHandler)
 	mux.HandleFunc("GET /frame/{key}", frameHandler)
+	mux.HandleFunc("GET /ime/{key}", imeHandler)
 	mux.HandleFunc("GET /ws", wsHandler)
 	mux.HandleFunc("POST /rename/{key}", renameHandler)
 	mux.HandleFunc("POST /tap/{key}", tapHandler)
