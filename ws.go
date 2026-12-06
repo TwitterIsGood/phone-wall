@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -47,6 +48,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	sendText := func(v any) {
 		b, _ := json.Marshal(v)
 		writeMu.Lock()
+		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		_ = ws.WriteMessage(websocket.TextMessage, b)
 		writeMu.Unlock()
 	}
@@ -69,12 +71,36 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	defer sess.close()
 	sendText(map[string]any{"ready": true})
 
+	// Half-open TCP (browser killed, Wi-Fi switch, NAT timeout) would
+	// otherwise leave this handler and the video pump stuck forever, with the
+	// page showing its last frame.
+	done := make(chan struct{})
+	defer close(done)
+	_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	})
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				_ = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+				sendText(map[string]any{"hb": 1})
+			}
+		}
+	}()
+
 	go func() {
 		buf := make([]byte, 64<<10)
 		for {
 			n, err := sess.video.Read(buf)
 			if n > 0 {
 				writeMu.Lock()
+				_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				e := ws.WriteMessage(websocket.BinaryMessage, buf[:n])
 				writeMu.Unlock()
 				if e != nil {

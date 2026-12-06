@@ -25,6 +25,8 @@
  .dot.unknown{background:#eab308}
  .tcanvas{width:100%;height:auto;max-width:100%;display:block;background:#000;border-radius:6px;touch-action:none;user-select:none;-webkit-user-drag:none}
  .tile.offline .tcanvas{opacity:.35}
+ .tile.stale .tcanvas{opacity:.5}
+ .tile.stale::after{content:attr(data-stale);position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:6;padding:8px 14px;border-radius:999px;background:rgba(0,0,0,.78);color:#fbbf24;font-size:13px;pointer-events:none;white-space:nowrap}
  .tile.active{outline:2px solid #2d6cdf;outline-offset:1px}
  #kbd{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;resize:none;pointer-events:none;font-size:16px}
  #toast{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);background:rgba(0,0,0,.8);color:#ddd;padding:6px 12px;border-radius:999px;font-size:12px;display:none;z-index:20}
@@ -134,6 +136,7 @@ class Tile{
   constructor(key,name){
     this.key=key; this.name=name;
     this.el=document.createElement('div'); this.el.className='tile';
+    this.el.dataset.stale=I18N.t('streamStalled');
     const head=document.createElement('div'); head.className='thead';
     this.dot=document.createElement('span'); this.dot.className='dot'; this.dot.id='dot_'+key;
     const a=document.createElement('a'); a.className='tname'; a.textContent=name;
@@ -152,7 +155,7 @@ class Tile{
     GRID.appendChild(this.el);
     this.gen=0; this.ws=null; this.wsReady=false; this.wsInput=false;
     this.decoder=null; this.cfgKey=''; this.sps=null; this.pps=null; this.pend=[]; this.ts=0;
-    this.buf=new Uint8Array(0); this.lastChunk=0; this.idle=0; this.frameCount=0;
+    this.buf=new Uint8Array(0); this.lastChunk=0; this.lastHb=0; this.idle=0; this.watch=0; this.frameCount=0;
     this.g=null; this.lastMove=0;
     this.el.addEventListener('pointerdown',e=>{
       setActive(this);
@@ -188,6 +191,8 @@ class Tile{
     if(this.ws){try{this.ws.onmessage=this.ws.onclose=this.ws.onerror=null;this.ws.close();}catch(e){} this.ws=null;}
     this.wsReady=false; this.wsInput=false;
     if(this.idle){clearInterval(this.idle); this.idle=0;}
+    if(this.watch){clearInterval(this.watch); this.watch=0;}
+    this.el.classList.remove('stale');
     if(this.decoder){try{this.decoder.close();}catch(e){} this.decoder=null;}
     this.cfgKey=''; this.sps=null; this.pps=null; this.pend=[]; this.ts=0; this.frameCount=0; this.buf=new Uint8Array(0);
     try{this.ctx.fillStyle='#000';this.ctx.fillRect(0,0,this.canvas.width,this.canvas.height);}catch(e){}
@@ -203,12 +208,14 @@ class Tile{
     }
     catch(e){this.retry(my);return;}
     this.ws=sock; sock.binaryType='arraybuffer';
+    this.lastChunk=this.lastHb=performance.now();
     sock.onmessage=e=>{
       if(my!==this.gen) return;
       if(typeof e.data==='string'){
         let m; try{m=JSON.parse(e.data);}catch(_){return;}
-        if(m.ready){this.wsReady=true; this.wsInput=true;}
+        if(m.ready){this.wsReady=true; this.wsInput=true; this.lastHb=performance.now();}
         if(m.mode==='screenrecord'){this.wsReady=true; this.wsInput=false;}
+        if(m.hb){this.lastHb=performance.now(); this.el.classList.remove('stale');}
         return;
       }
       this.wsReady=true;
@@ -223,6 +230,7 @@ class Tile{
       this.wsReady=false; this.wsInput=false;
       if(this.ws===sock) this.ws=null;
       if(this.idle){clearInterval(this.idle); this.idle=0;}
+      if(this.watch){clearInterval(this.watch); this.watch=0;}
       this.retry(my);
     };
     sock.onerror=()=>{try{sock.close();}catch(e){}};
@@ -233,6 +241,25 @@ class Tile{
         for(const nal of r.nals){ if(my!==this.gen) return; this.handleNal(nal,my); }
       }
     },80);
+    // Freshness watchdog. A half-open socket never fires onclose, so nothing
+    // would otherwise wake the page up after the stream dies -- it just keeps
+    // showing the last decoded frame forever.
+    this.watch=setInterval(()=>{
+      if(my!==this.gen){clearInterval(this.watch);return;}
+      const now=performance.now();
+      const last=Math.max(this.lastChunk,this.lastHb);
+      if(now-last>20000){
+        try{this.ws&&this.ws.close();}catch(e){}
+        return;
+      }
+      // Decoder backlog means the picture is running behind real time;
+      // reconnect for a fresh keyframe instead of showing history.
+      if(this.decoder&&this.decoder.decodeQueueSize>60){
+        try{this.ws&&this.ws.close();}catch(e){}
+        return;
+      }
+      this.el.classList.toggle('stale', now-last>12000);
+    },2000);
   }
   retry(my){
     if(my!==this.gen) return;

@@ -15,9 +15,79 @@ import (
 // A tile session is shared by every viewer of the same device. It survives a
 // page refresh (30 s idle grace) and keeps the latest GOP cached, so a new
 // WebSocket receives a keyframe immediately instead of waiting for the encoder.
+type outMsg struct {
+	mt int
+	b  []byte
+}
+
 type tileSub struct {
-	ws *websocket.Conn
-	mu sync.Mutex
+	ws     *websocket.Conn
+	mu     sync.Mutex
+	closed bool
+	out    chan outMsg
+	done   chan struct{}
+}
+
+func newTileSub(ws *websocket.Conn) *tileSub {
+	s := &tileSub{
+		ws:   ws,
+		out:  make(chan outMsg, 32),
+		done: make(chan struct{}),
+	}
+	go s.writer()
+	return s
+}
+
+func (s *tileSub) writer() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case m := <-s.out:
+			if !s.write(m) {
+				return
+			}
+		}
+	}
+}
+
+// write runs only on the writer goroutine, so it needs no lock; Close is safe
+// to call concurrently with it.
+func (s *tileSub) write(m outMsg) bool {
+	_ = s.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := s.ws.WriteMessage(m.mt, m.b); err != nil {
+		s.close()
+		return false
+	}
+	return true
+}
+
+// enqueue never blocks or takes a lock: a viewer that cannot keep up loses
+// frames (the next keyframe repairs it) rather than stalling the pump for
+// everybody else.
+func (s *tileSub) enqueue(mt int, b []byte) {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	select {
+	case s.out <- outMsg{mt, b}:
+	default:
+	}
+}
+
+func (s *tileSub) sendBinary(b []byte) { s.enqueue(websocket.BinaryMessage, b) }
+func (s *tileSub) sendText(b []byte)   { s.enqueue(websocket.TextMessage, b) }
+
+func (s *tileSub) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.done)
+		_ = s.ws.Close()
+	}
+	s.mu.Unlock()
 }
 
 type tileSession struct {
@@ -36,6 +106,7 @@ type tileSession struct {
 	video   net.Conn
 	control net.Conn
 	cmd     *exec.Cmd
+	exited  chan error
 	port    int
 	stop    chan struct{}
 }
@@ -73,16 +144,56 @@ func (ts *tileSession) start() error {
 	ts.video = s.video
 	ts.control = s.control
 	ts.cmd = s.cmd
+	ts.exited = s.exited
 	ts.port = s.port
 	go ts.videoPump()
+	go ts.heartbeat()
+	if ts.exited != nil {
+		// The adb/scrcpy shell can die at any time (USB glitch, adb restart,
+		// device reboot). Tear the session down eagerly so every viewer gets a
+		// close event and reconnects instead of showing the last frame forever.
+		go func() {
+			<-ts.exited
+			ts.shutdown()
+		}()
+	}
 	return nil
 }
 
+// heartbeat keeps every subscriber's TCP path verified (browsers answer pings
+// automatically) and gives the client an application-level sign of life. A
+// device with a static screen legitimately sends no video for minutes, so the
+// client cannot use "no frames" alone to detect a dead connection.
+func (ts *tileSession) heartbeat() {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	hb := []byte(`{"hb":1}`)
+	for {
+		select {
+		case <-ts.stop:
+			return
+		case <-t.C:
+			ts.mu.Lock()
+			subs := make([]*tileSub, 0, len(ts.subs))
+			for sub := range ts.subs {
+				subs = append(subs, sub)
+			}
+			ts.mu.Unlock()
+			for _, sub := range subs {
+				// Ping in the background: a viewer whose TCP buffer is full
+				// would otherwise delay heartbeats for everyone else.
+				go sub.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+				sub.sendText(hb)
+			}
+		}
+	}
+}
+
 func (ts *tileSession) addSub(ws *websocket.Conn) *tileSub {
-	sub := &tileSub{ws: ws}
+	sub := newTileSub(ws)
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
 	if ts.closed {
+		ts.mu.Unlock()
 		return nil
 	}
 	ts.subs[sub] = true
@@ -90,16 +201,17 @@ func (ts *tileSession) addSub(ws *websocket.Conn) *tileSub {
 		ts.stopAt.Stop()
 		ts.stopAt = nil
 	}
-	if len(ts.cache) > 0 {
-		sub.mu.Lock()
-		_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		_ = ws.WriteMessage(websocket.BinaryMessage, ts.cache)
-		sub.mu.Unlock()
+	cache := append([]byte(nil), ts.cache...)
+	ts.mu.Unlock()
+	// Never write under ts.mu: a slow new viewer must not block the pump.
+	if len(cache) > 0 {
+		sub.sendBinary(cache)
 	}
 	return sub
 }
 
 func (ts *tileSession) removeSub(sub *tileSub) {
+	sub.close() // stop its writer goroutine
 	ts.mu.Lock()
 	delete(ts.subs, sub)
 	if len(ts.subs) == 0 && !ts.closed {
@@ -117,6 +229,28 @@ func (ts *tileSession) stopIfIdle() {
 	ts.closed = true
 	close(ts.stop)
 	ts.mu.Unlock()
+	ts.teardown()
+}
+
+// shutdown stops the session and closes every subscriber, so clients reconnect
+// and get a fresh session instead of showing a frozen frame forever.
+func (ts *tileSession) shutdown() {
+	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
+	ts.closed = true
+	close(ts.stop)
+	subs := make([]*tileSub, 0, len(ts.subs))
+	for sub := range ts.subs {
+		subs = append(subs, sub)
+	}
+	ts.subs = map[*tileSub]bool{}
+	ts.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
 	ts.teardown()
 }
 
@@ -192,8 +326,8 @@ func splitNALs(buf []byte) (nals [][]byte, rest []byte) {
 
 func (ts *tileSession) broadcast(nals [][]byte) {
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
 	if ts.closed {
+		ts.mu.Unlock()
 		return
 	}
 	for _, nal := range nals {
@@ -219,14 +353,20 @@ func (ts *tileSession) broadcast(nals [][]byte) {
 		if len(ts.cache) > 8<<20 {
 			ts.cache = ts.cache[:0]
 		}
-		for sub := range ts.subs {
-			sub.mu.Lock()
-			_ = sub.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			err := sub.ws.WriteMessage(websocket.BinaryMessage, nal)
-			sub.mu.Unlock()
-			if err != nil {
-				sub.ws.Close()
-			}
+	}
+	subs := make([]*tileSub, 0, len(ts.subs))
+	for sub := range ts.subs {
+		subs = append(subs, sub)
+	}
+	ts.mu.Unlock()
+
+	// Queue outside the lock. Copy each NAL once (the pump reuses its read
+	// buffer, and queued messages must stay immutable) and share it read-only
+	// across viewers; a slow viewer no longer freezes the pump.
+	for _, nal := range nals {
+		b := append([]byte(nil), nal...)
+		for _, sub := range subs {
+			sub.sendBinary(b)
 		}
 	}
 }
@@ -250,30 +390,18 @@ func (ts *tileSession) videoPump() {
 		}
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				if len(buf) > 0 {
-					ts.broadcast([][]byte{buf})
-					buf = nil
+				// Do NOT flush the trailing partial NAL: broadcasting it
+				// truncates the frame and every following byte arrives as a
+				// bogus NAL, corrupting the stream. Keep buffering instead.
+				if len(buf) > 8<<20 {
+					buf = buf[len(buf)-64<<10:]
 				}
 				continue
 			}
-			ts.stopIfIdleForever()
+			ts.shutdown()
 			return
 		}
 	}
-}
-
-// stopIfIdleForever tears the session down when the video stream dies, even if
-// viewers are still attached; their next reconnect starts a fresh session.
-func (ts *tileSession) stopIfIdleForever() {
-	ts.mu.Lock()
-	if ts.closed {
-		ts.mu.Unlock()
-		return
-	}
-	ts.closed = true
-	close(ts.stop)
-	ts.mu.Unlock()
-	ts.teardown()
 }
 
 func handleTileWS(w http.ResponseWriter, r *http.Request, key, dev string) {
@@ -282,6 +410,12 @@ func handleTileWS(w http.ResponseWriter, r *http.Request, key, dev string) {
 		return
 	}
 	defer ws.Close()
+	// Detect half-open connections: the browser answers our pings, so a
+	// missing pong past the deadline means the tab/network is gone.
+	_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	})
 
 	ts, serr := getTileSession(key, dev)
 	if serr != nil {
@@ -299,13 +433,10 @@ func handleTileWS(w http.ResponseWriter, r *http.Request, key, dev string) {
 	if sub == nil {
 		return
 	}
-	log.Printf("TILE %s subscribed cache=%d", key, len(ts.cache))
+	log.Printf("TILE %s subscribed", key)
 	defer ts.removeSub(sub)
 	ready, _ := json.Marshal(map[string]any{"ready": true})
-	sub.mu.Lock()
-	_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_ = ws.WriteMessage(websocket.TextMessage, ready)
-	sub.mu.Unlock()
+	sub.sendText(ready)
 
 	for {
 		_, data, err := ws.ReadMessage()

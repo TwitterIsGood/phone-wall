@@ -39,6 +39,7 @@ type session struct {
 	control net.Conn
 	port    int
 	cmd     *exec.Cmd
+	exited  chan error
 }
 
 // resolveJar looks for scrcpy-server next to a scrcpy install, in the common
@@ -147,7 +148,7 @@ func startSession(key, dev string, tile bool) (*session, error) {
 		removeForward(dev, port)
 		return nil, err
 	}
-	return &session{dev: dev, video: video, control: control, port: port, cmd: cmd}, nil
+	return &session{dev: dev, video: video, control: control, port: port, cmd: cmd, exited: exited}, nil
 }
 
 func (s *session) close() {
@@ -370,6 +371,7 @@ func streamScreenrecord(dev string, ws *websocket.Conn, writeMu *sync.Mutex) {
 		n, err := stdout.Read(buf)
 		if n > 0 {
 			writeMu.Lock()
+			_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			e := ws.WriteMessage(websocket.BinaryMessage, buf[:n])
 			writeMu.Unlock()
 			if e != nil {

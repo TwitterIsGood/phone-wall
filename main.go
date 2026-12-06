@@ -59,8 +59,11 @@ func main() {
 		fmt.Printf("phone-wall %s\n", version)
 		return
 	}
-	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(64 << 20)
+	// A tight soft limit makes the runtime GC-thrash once a few tile sessions
+	// are open (each keeps an IDR cache of up to 8 MiB); the resulting pauses
+	// show up as stalls on the wall.
+	debug.SetGCPercent(100)
+	debug.SetMemoryLimit(256 << 20)
 
 	adbPath = *flagADB
 	scrcpyVersion = *flagJarVer
