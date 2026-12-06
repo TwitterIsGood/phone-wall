@@ -246,9 +246,13 @@
 
   #grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 22px;
     align-items: start;
+  }
+  /* Medium desktop: two per row keeps the phones readable. */
+  @media (min-width: 769px) and (max-width: 1100px) {
+    #grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
   .empty {
@@ -296,7 +300,8 @@
 
   .chassis {
     position: relative;
-    width: 100%;
+    width: min(100%, calc(var(--bezel-h, 10000px) * 9 / 19.5));
+    margin: 0 auto;
     padding: 0;
     border-radius: 18px;
     background: #060608;
@@ -1409,6 +1414,38 @@ function showSkeletons() {
   }
 }
 
+// Fit the whole wall into the viewport: with a fixed column count, shrink the
+// phone frames until every row is visible without scrolling.
+function fitWall() {
+  const wall = document.getElementById('wallView');
+  const grid = document.getElementById('grid');
+  if (!wall || !grid || !tiles.length) return;
+  const cols = wallWidthCols();
+  const cs = getComputedStyle(grid);
+  const gapX = parseFloat(cs.columnGap) || 22;
+  const gapY = parseFloat(cs.rowGap) || gapX;
+  const ws = getComputedStyle(wall);
+  const padX = (parseFloat(ws.paddingLeft) || 0) + (parseFloat(ws.paddingRight) || 0);
+  const padY = (parseFloat(ws.paddingTop) || 0) + (parseFloat(ws.paddingBottom) || 0);
+  const rows = Math.ceil(tiles.length / cols);
+  const colW = (wall.clientWidth - padX - gapX * (cols - 1)) / cols;
+  const availH = wall.clientHeight - padY - gapY * (rows - 1);
+  const caption = 26; // caption row + tile padding
+  const byHeight = availH / rows - caption;
+  const byWidth = colW * 19.5 / 9;
+  const h = Math.max(140, Math.floor(Math.min(byHeight, byWidth)));
+  grid.style.setProperty('--bezel-h', h + 'px');
+}
+function wallWidthCols() {
+  const w = window.innerWidth;
+  if (w > 1100) return 3;
+  return 2;
+}
+window.addEventListener('resize', () => {
+  clearTimeout(fitWall._t);
+  fitWall._t = setTimeout(fitWall, 120);
+});
+
 async function loadDevices() {
   showSkeletons();
   let d = { devices: [] };
@@ -1437,6 +1474,7 @@ async function loadDevices() {
     GRID.appendChild(e);
     ONLINE_LABEL.textContent = I18N.t('onlineCount', { online: 0, total: 0 });
   }
+  fitWall();
   updateStatus();
 
   // If landed directly on "/" or "/?dev=...", immediately open Focus over the Wall
