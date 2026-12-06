@@ -73,6 +73,14 @@ func fileExists(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
+func remoteJarPath() string {
+	v := strings.TrimSpace(scrcpyVersion)
+	if v == "" {
+		v = "default"
+	}
+	return "/data/local/tmp/scrcpy-server-" + v + ".jar"
+}
+
 func ensureJar(dev string) error {
 	if scrcpyJar == "" {
 		scrcpyJar = resolveJar("")
@@ -83,10 +91,11 @@ func ensureJar(dev string) error {
 	if !fileExists(scrcpyJar) {
 		return fmt.Errorf("scrcpy-server not found at %s", scrcpyJar)
 	}
-	if _, err := adbOut(10*time.Second, adbFor(dev, "shell", "test", "-f", "/data/local/tmp/scrcpy-server.jar")...); err == nil {
+	remote := remoteJarPath()
+	if out, err := adbOut(10*time.Second, adbFor(dev, "shell", "test -f "+remote+" && echo OK")...); err == nil && strings.TrimSpace(out) == "OK" {
 		return nil
 	}
-	if _, err := adbOut(30*time.Second, adbFor(dev, "push", scrcpyJar, "/data/local/tmp/scrcpy-server.jar")...); err != nil {
+	if _, err := adbOut(30*time.Second, adbFor(dev, "push", scrcpyJar, remote)...); err != nil {
 		return fmt.Errorf("push scrcpy-server: %w", err)
 	}
 	return nil
@@ -117,8 +126,8 @@ func startSession(key, dev string, tile bool) (*session, error) {
 		fps, bitrate, maxSize = "30", "12000000", "1440"
 		codecOpt = " video_codec_options=i-frame-interval:int=2"
 	}
-	cmdStr := fmt.Sprintf("CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server %s scid=%s log_level=error video=true audio=false control=true cleanup=false tunnel_forward=true raw_stream=true stay_awake=true max_fps=%s max_size=%s video_bit_rate=%s%s",
-		scrcpyVersion, scid, fps, maxSize, bitrate, codecOpt)
+	cmdStr := fmt.Sprintf("CLASSPATH=%s app_process / com.genymobile.scrcpy.Server %s scid=%s log_level=error video=true audio=false control=true cleanup=false tunnel_forward=true raw_stream=true stay_awake=true max_fps=%s max_size=%s video_bit_rate=%s%s",
+		remoteJarPath(), scrcpyVersion, scid, fps, maxSize, bitrate, codecOpt)
 	cmd := exec.Command(adbPath, adbFor(dev, "shell", cmdStr)...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

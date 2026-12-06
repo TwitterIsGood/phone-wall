@@ -362,3 +362,13 @@ func frameHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write(b)
 }
+
+func imeHandler(w http.ResponseWriter, r *http.Request) {
+	_, dev, ok := requireDevice(w, r)
+	if !ok {
+		return
+	}
+	out, err := adbOut(2500*time.Millisecond, adbFor(dev, "shell", "dumpsys", "input_method")...)
+	shown := err == nil && strings.Contains(out, "mInputShown=true")
+	jsonReply(w, map[string]any{"ime": shown})
+}
