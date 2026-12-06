@@ -28,6 +28,22 @@ All notable changes to this project are documented here. The format follows
 - The grid header hint and tile selection (blue outline) make the active
   keyboard target explicit.
 
+### Fixed
+
+- A stalled viewer no longer freezes the whole device: every WebSocket now has
+  its own bounded write queue and deadline, so a backgrounded or half-open tab
+  cannot block the video pump for the other viewers.
+- A dead upstream session now closes every subscriber instead of leaving them
+  on the last frame; clients reconnect within ~1 s and get the cached keyframe.
+- Added ping/pong and application-level heartbeats on the server, plus a
+  freshness watchdog in the browser. A half-open connection or a growing
+  decoder backlog now triggers a reconnect instead of showing an old frame
+  indefinitely; stale tiles show a "stream stalled" badge.
+- Partial H.264 NAL units are no longer flushed on a read timeout, which
+  corrupted the stream and caused decode errors.
+- Raised the soft memory limit (64 MiB to 256 MiB) and stopped forcing extra GC
+  cycles; several open tile sessions could make the runtime GC-thrash.
+
 ## [0.1.1] - 2026-11-24
 
 ### Added

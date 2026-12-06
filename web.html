@@ -82,7 +82,7 @@ let cur=new URLSearchParams(location.search).get('dev')||localStorage.getItem('p
 let status={}, offlineShown=false, loadingTimer=0, devNames={};
 let gen=0, ws=null, wsReady=false, wsInput=false;
 let decoder=null, configuredKey='', sps=null, pps=null, pend=[], ts=0, frameCount=0;
-let buf=new Uint8Array(0), lastChunk=0, idleTimer=0, lastMoveMs=0;
+let buf=new Uint8Array(0), lastChunk=0, lastHb=0, idleTimer=0, watchTimer=0, lastMoveMs=0;
 
 function showLoading(t,off){LOADTXT.textContent=t;LOADING.classList.toggle('off',!!off);LOADING.classList.add('show');}
 function hideLoading(){LOADING.classList.remove('show');}
@@ -161,6 +161,7 @@ function stopVideo(){
   if(ws){ try{ws.onmessage=ws.onclose=ws.onerror=null; ws.close();}catch(e){} ws=null; }
   wsReady=false; wsInput=false;
   if(idleTimer){clearInterval(idleTimer); idleTimer=0;}
+  if(watchTimer){clearInterval(watchTimer); watchTimer=0;}
   if(decoder){try{decoder.close()}catch(e){} decoder=null;}
   configuredKey=''; sps=null; pps=null; pend=[]; ts=0; frameCount=0;
   buf=new Uint8Array(0);
@@ -193,13 +194,14 @@ function connectWS(){
   try{
     sock=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?dev=${encodeURIComponent(cur)}`);
   }catch(e){ scheduleReconnect(my); return; }
-  ws=sock; sock.binaryType='arraybuffer'; lastChunk=performance.now();
+  ws=sock; sock.binaryType='arraybuffer'; lastChunk=lastHb=performance.now();
   sock.onmessage=e=>{
     if(my!==gen) return;
     if(typeof e.data==='string'){
       let m; try{m=JSON.parse(e.data)}catch(_){return}
-      if(m.ready){ wsReady=true; wsInput=true; }
+      if(m.ready){ wsReady=true; wsInput=true; lastHb=performance.now(); }
       if(m.mode==='screenrecord'){ wsReady=true; wsInput=false; }
+      if(m.hb){ lastHb=performance.now(); return; }
       if(m.error) console.warn('mirror:', m.error);
       return;
     }
@@ -215,6 +217,7 @@ function connectWS(){
     wsReady=false; wsInput=false;
     if(ws===sock) ws=null;
     if(idleTimer){clearInterval(idleTimer); idleTimer=0;}
+    if(watchTimer){clearInterval(watchTimer); watchTimer=0;}
     showLoading(I18N.t('reconnectingMsg',{name:displayNameOf(cur)}));
     scheduleReconnect(my);
   };
@@ -226,6 +229,19 @@ function connectWS(){
       for(const nal of r.nals){ if(my!==gen) return; handleNal(nal,my); }
     }
   },80);
+  // Freshness watchdog: a half-open socket never fires onclose, so without
+  // this the page would keep showing the last frame indefinitely.
+  watchTimer=setInterval(()=>{
+    if(my!==gen){clearInterval(watchTimer);return;}
+    const now=performance.now();
+    if(now-Math.max(lastChunk,lastHb)>20000){
+      try{ws&&ws.close()}catch(e){}
+      return;
+    }
+    if(decoder&&decoder.decodeQueueSize>60){
+      try{ws&&ws.close()}catch(e){}
+    }
+  },2000);
   clearTimeout(loadingTimer);
   loadingTimer=setTimeout(()=>{ if(my===gen) hideLoading(); },2500);
 }
